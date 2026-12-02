@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gesture Board</title>
+<style>
+  body { margin:0; background:#111; color:#eee; font-family:sans-serif; text-align:center; }
+  canvas { width:100%; max-width:1280px; max-height:85vh; object-fit:contain; }
+  video { display:none; }
+  button { font-size:18px; padding:10px 24px; margin:8px; }
+</style>
+</head>
+<body>
+<button id="start">Start Camera</button>
+<div id="status">Press Start. UNLOCK: show 2 fingers, then open palm.</div>
+<video id="video" playsinline muted></video>
+<canvas id="screen" width="1280" height="720"></canvas>
+
+<script src="https://cdn.jsdelivr.net/npm/mathjs@13.2.0/lib/browser/math.js"></script>
+<script type="module">
+const VERSION = "0.10.14";
+const CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VERSION}`;
+const MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+
+const video = document.getElementById("video");
+const canvas = document.getElementById("screen");
+const ctx = canvas.getContext("2d");
+const statusBox = document.getElementById("status");
+const W = canvas.width, H = canvas.height;
+
+// ---------- App state ----------
+let landmarker, shapes = [], stroke = [], color = "#ff3b30", mode = "DRAW";
+let expr = "", answer = "";
+let locked = true, unlockStep = 0, holdStart = 0, owner = null, lastSeen = 0;
+let wasPinching = false, palmStart = 0, gesture = "none", candidate = "none", count = 0;
+
+const COLORS = ["#ff3b30", "#34c759", "#007aff", "#ffcc00", "#af52de", "#ffffff"];
+const KEYS = [
+  ["7","8","9","/","(",")"],
+  ["4","5","6","*","^","x"],
+  ["1","2","3","-","sqrt(","="],
+  ["0",".","+","sin(","cos(","pi"],
+  ["DEL","CLR","SOLVE","d/dx","log(","e"]
+];
+
+function buttons() {
+  const list = COLORS.map((c, i) => ({ x:20+i*100, y:15, w:85, h:70, color:c }));
+  ["UNDO","CLEAR","MATH","LOCK"].forEach((t, i) =>
+    list.push({ x:640+i*155, y:15, w:140, h:70, label: t === "MATH" && mode === "MATH" ? "DRAW" : t, action:t }));
+  if (mode === "MATH")
+    KEYS.forEach((row, r) => row.forEach((k, c) =>
+      list.push({ x:250+c*130, y:250+r*90, w:120, h:80, label:k, key:k })));
+  return list;
+}
+
+// ---------- Hand gesture detection ----------
+const dist = (a, b) => Math.hypot(a.x-b.x, a.y-b.y);
+const toPixel = p => ({ x:(1-p.x)*W, y:p.y*H });   // mirror image
+
+function readHand(lm) {
+  const p = lm.map(toPixel);
+  const palm = dist(p[0], p[9]);
+  const up = [[8,6],[12,10],[16,14],[20,18]].map(([t,j]) => dist(p[t],p[0]) > dist(p[j],p[0])*1.15);
+  const gap = dist(p[4], p[8]) / palm;
+  const reaching = dist(p[8],p[0]) > dist(p[5],p[0])*1.2;      // not a fist
+  const pinch = reaching && gap < (wasPinching ? 0.45 : 0.3);
+  const [i, m, r, l] = up;
+  let name = "none";
+  if (pinch) name = "pinch";
+  else if (i && m && r && l) name = "palm";
+  else if (i && m && !r && !l) name = "two";
+  else if (i && !m && !r && !l) name = "draw";
+  const cursor = pinch ? { x:(p[4].x+p[8].x)/2, y:(p[4].y+p[8].y)/2 } : p[8];
+  return { name, cursor, points:p };
+}
+
+// A gesture must stay for 4 frames before it counts (removes flicker)
+function stable(name) {
+  if (name === candidate) count++; else { candidate = name; count = 1; }
+  if (count >= 4) gesture = name;
+  return gesture;
+}
+
+// Only follow the hand that unlocked the app
+function pickOwner(hands) {
+  if (!hands.length) return null;
+  if (locked || !owner) return hands[0];
+  let best = null, bestD = 0.2;
+  for (const h of hands) {
+    const d = dist(h[0], owner);
+    if (d < bestD) { best = h; bestD = d; }
+  }
+  return best;
+}
+
+function lockApp() {
+  finishStroke();
+  locked = true; owner = null; unlockStep = 0; holdStart = 0;
+}
+
+// Secret unlock: 2 fingers, then open palm. Change this to your own secret.
+const SECRET = ["two", "palm"];
+function tryUnlock(g, now) {
+  if (g !== SECRET[unlockStep]) { holdStart = 0; return; }
+  holdStart ||= now;
+  if (now - holdStart > 800) {
+    unlockStep++; holdStart = 0;
+    if (unlockStep === SECRET.length) { locked = false; unlockStep = 0; palmStart = Infinity; }
+  }
+}
+
+// ---------- Shape recognition ----------
+function simplify(pts, eps) {                       // Ramer-Douglas-Peucker
+  const a = pts[0], b = pts[pts.length-1];
+  let max = 0, index = 0;
+  for (let i = 1; i < pts.length-1; i++) {
+    const len = dist(a,b) || 1;
+    const d = Math.abs((b.x-a.x)*(a.y-pts[i].y) - (a.x-pts[i].x)*(b.y-a.y)) / len;
+    if (d > max) { max = d; index = i; }
+  }
+  if (max <= eps) return [a, b];
+  return [...simplify(pts.slice(0,index+1), eps).slice(0,-1), ...simplify(pts.slice(index), eps)];
+}
+
+function recognise(pts) {
+  const xs = pts.map(p=>p.x), ys = pts.map(p=>p.y);
+  const w = Math.max(...xs)-Math.min(...xs), h = Math.max(...ys)-Math.min(...ys);
+  const size = Math.hypot(w, h);
+  if (size < 40) return null;
+  if (dist(pts[0], pts[pts.length-1]) > size*0.3) return { type:"line", pts };
+
+  const cx = xs.reduce((a,b)=>a+b)/pts.length, cy = ys.reduce((a,b)=>a+b)/pts.length;
+  const centre = { x:cx, y:cy };
+  const farthest = (list, from) => list.reduce((best,p,i) => dist(p,from) > dist(list[best],from) ? i : best, 0);
+  const s = farthest(pts, centre);
+  const loop = [...pts.slice(s), ...pts.slice(0,s)];       // start at a corner
+  const o = farthest(loop, loop[0]);
+  const corners = [
+    ...simplify(loop.slice(0,o+1), size*0.08).slice(0,-1),
+    ...simplify([...loop.slice(o), loop[0]], size*0.08).slice(0,-1)
+  ];
+  if (corners.length === 3) return { type:"triangle", pts:corners };
+  if (corners.length === 4) return { type:"rectangle", pts:corners };
+
+  const radii = pts.map(p => dist(p, centre));
+  const mean = radii.reduce((a,b)=>a+b)/radii.length;
+  const dev = Math.sqrt(radii.reduce((a,r)=>a+(r-mean)**2,0)/radii.length);
+  if (dev/mean < 0.2) return { type:"circle", cx, cy, r:(w+h)/4 };
+  return { type:"freeform", pts };
+}
+
+function finishStroke() {
+  if (stroke.length > 8) {
+    const shape = recognise(stroke);
+    if (shape) shapes.push({ ...shape, stroke:color, fill:null });
+  }
+  stroke = [];
+}
+
+function path(s) {
+  ctx.beginPath();
+  if (s.type === "circle") ctx.arc(s.cx, s.cy, s.r, 0, Math.PI*2);
+  else {
+    s.pts.forEach((p,i) => i ? ctx.lineTo(p.x,p.y) : ctx.moveTo(p.x,p.y));
+    if (s.type !== "line") ctx.closePath();
+  }
+}
+
+function fillAt(p) {
+  for (let i = shapes.length-1; i >= 0; i--) {
+    if (shapes[i].type === "line") continue;
+    path(shapes[i]);
+    if (ctx.isPointInPath(p.x, p.y)) { shapes[i].fill = color; return; }
+  }
+}
+
+// ---------- Maths ----------
+function solve(text) {
+  if (!text.includes("=")) {
+    if (/\bx\b|\dx/.test(text)) return "Add = to make an equation";
+    return math.format(math.evaluate(text), { precision:10 });
+  }
+  const [left, right] = text.split("=");
+  const f = math.compile(`(${left}) - (${right || 0})`);
+  const val = x => { const v = f.evaluate({ x }); return typeof v === "number" ? v : NaN; };
+  const roots = [];
+  for (let start = -100.3; start <= 100; start += 1) {
+    let x = start;
+    for (let i = 0; i < 100; i++) {
+      const y = val(x), slope = (val(x+1e-6) - val(x-1e-6)) / 2e-6;
+      if (!isFinite(y) || !slope) break;
+      const step = y/slope;
+      x -= step;
+      if (Math.abs(step) < 1e-6) {
+        if (Math.abs(val(x)) < 1e-6 && Math.abs(x) < 1e6 && !roots.some(r => Math.abs(r-x) < 1e-3)) roots.push(x);
+        break;
+      }
+    }
+    if (roots.length >= 6) break;
+  }
+  return roots.length ? "x = " + roots.sort((a,b)=>a-b).map(r => +r.toFixed(4)).join(", ") : "No real root found";
+}
+
+function pressKey(k) {
+  try {
+    if (k === "CLR") { expr = ""; answer = ""; }
+    else if (k === "DEL") expr = expr.replace(/(sqrt\(|sin\(|cos\(|log\(|pi|.)$/, "");
+    else if (k === "SOLVE") answer = solve(expr);
+    else if (k === "d/dx") answer = "d/dx = " + math.derivative(expr, "x").toString();
+    else expr += k;
+  } catch { answer = "Check the expression"; }
+}
+
+function click(p) {
+  const b = buttons().find(b => p.x>b.x && p.x<b.x+b.w && p.y>b.y && p.y<b.y+b.h);
+  if (!b) { if (mode === "DRAW") fillAt(p); return; }
+  if (b.color) color = b.color;
+  else if (b.key) pressKey(b.key);
+  else if (b.action === "UNDO") shapes.pop();
+  else if (b.action === "CLEAR") shapes = [];
+  else if (b.action === "MATH") mode = mode === "MATH" ? "DRAW" : "MATH";
+  else if (b.action === "LOCK") lockApp();
+}
+
+// ---------- Screen ----------
+function render(hand) {
+  ctx.save(); ctx.translate(W,0); ctx.scale(-1,1);
+  ctx.drawImage(video, 0, 0, W, H);
+  ctx.restore();
+  ctx.fillStyle = "rgba(0,0,0,0.35)"; ctx.fillRect(0,0,W,H);
+
+  ctx.lineWidth = 6; ctx.lineJoin = ctx.lineCap = "round";
+  for (const s of shapes) {
+    path(s);
+    if (s.fill) { ctx.fillStyle = s.fill; ctx.fill(); }
+    ctx.strokeStyle = s.stroke; ctx.stroke();
+  }
+  if (stroke.length) { path({ type:"line", pts:stroke }); ctx.strokeStyle = color; ctx.stroke(); }
+
+  ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.font = "28px sans-serif";
+  for (const b of buttons()) {
+    ctx.fillStyle = b.color || "#333"; ctx.fillRect(b.x,b.y,b.w,b.h);
+    if (b.color === color) { ctx.strokeStyle = "#0ff"; ctx.strokeRect(b.x,b.y,b.w,b.h); }
+    if (b.label) { ctx.fillStyle = "#fff"; ctx.fillText(b.label, b.x+b.w/2, b.y+b.h/2); }
+  }
+  if (mode === "MATH") {
+    ctx.fillStyle = "#000"; ctx.fillRect(250,110,770,130);
+    ctx.fillStyle = "#fff"; ctx.fillText(expr || "Pinch keys to type", 635, 145);
+    ctx.fillStyle = "#0f8"; ctx.fillText(answer, 635, 205);
+  }
+  if (hand) {
+    ctx.fillStyle = "#0ff";
+    for (const p of hand.points) { ctx.beginPath(); ctx.arc(p.x,p.y,4,0,7); ctx.fill(); }
+    ctx.beginPath(); ctx.arc(hand.cursor.x, hand.cursor.y, 14, 0, 7); ctx.stroke();
+  }
+  if (locked) {
+    ctx.fillStyle = "#ffcc00"; ctx.font = "40px sans-serif";
+    ctx.fillText(`LOCKED - hold ${unlockStep === 0 ? "2 fingers" : "open palm"}`, W/2, H-50);
+  }
+}
+
+// ---------- Main loop ----------
+let lastTime = -1;
+function loop() {
+  requestAnimationFrame(loop);
+  if (video.currentTime === lastTime) return;
+  lastTime = video.currentTime;
+  const now = performance.now();
+  const lm = pickOwner(landmarker.detectForVideo(video, now).landmarks);
+  let hand = null;
+
+  if (lm) {
+    hand = readHand(lm);
+    lastSeen = now;
+    const g = stable(hand.name);
+    if (locked) {
+      tryUnlock(g, now);
+      if (!locked) owner = lm[0];
+    } else {
+      owner = lm[0];
+      if (g === "draw" && mode === "DRAW" && hand.cursor.y > 100) stroke.push(hand.cursor);
+      else if (g !== "draw") finishStroke();
+
+      const pinching = g === "pinch";
+      if (pinching && !wasPinching) click(hand.cursor);
+      wasPinching = pinching;
+
+      // hold open palm for 2 seconds = clear
+      if (g === "palm") {
+        palmStart ||= now;
+        if (now - palmStart > 2000) { shapes = []; expr = answer = ""; palmStart = Infinity; }
+      } else palmStart = 0;
+    }
+  } else {
+    finishStroke();
+    gesture = candidate = "none"; wasPinching = false; holdStart = 0;
+    if (!locked && now - lastSeen > 3000) lockApp();   // your hand left: lock again
+  }
+  render(hand);
+  statusBox.textContent = locked ? "Locked" : `Unlocked | gesture: ${gesture}`;
+}
+
+document.getElementById("start").onclick = async e => {
+  e.target.disabled = true;
+  statusBox.textContent = "Loading...";
+  try {
+    const { HandLandmarker, FilesetResolver } = await import(CDN);
+    const files = await FilesetResolver.forVisionTasks(CDN + "/wasm");
+    landmarker = await HandLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: MODEL }, runningMode: "VIDEO", numHands: 2
+    });
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode:"user", width:1280, height:720 } });
+    await video.play();
+    loop();
+  } catch (err) {
+    statusBox.textContent = "Error: " + err.message;
+    e.target.disabled = false;
+  }
+};
+</script>
+</body>
+</html>
